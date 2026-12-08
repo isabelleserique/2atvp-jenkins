@@ -1,0 +1,110 @@
+pipeline {
+    agent none
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+    }
+
+    parameters {
+        choice(
+            name: 'CENARIO',
+            choices: ['SUCESSO', 'FALHA_COMPILACAO'],
+            description: 'Escolha o resultado que sera demonstrado.'
+        )
+    }
+
+    stages {
+        stage('Checkout do GitHub') {
+            agent any
+            steps {
+                deleteDir()
+                checkout scm
+                stash(
+                    name: 'fontes',
+                    includes: 'conversor.py,cenarios/falha_compilacao/conversor.py,tests/**,requirements-dev.txt'
+                )
+            }
+        }
+
+        stage('Build em container') {
+            agent {
+                docker {
+                    image 'python:3.11-slim'
+                }
+            }
+            steps {
+                unstash 'fontes'
+
+                sh '''
+                    set -eu
+                    CENARIO_ATUAL="${CENARIO:-SUCESSO}"
+
+                    echo "Container exclusivo do BUILD: $(hostname)"
+                    python --version
+                    mkdir -p artefato
+
+                    case "$CENARIO_ATUAL" in
+                        SUCESSO)
+                            cp conversor.py artefato/conversor.py
+                            ;;
+                        FALHA_COMPILACAO)
+                            cp cenarios/falha_compilacao/conversor.py artefato/conversor.py
+                            ;;
+                        *)
+                            echo "Cenario desconhecido: $CENARIO_ATUAL" >&2
+                            exit 2
+                            ;;
+                    esac
+
+                    python -m py_compile artefato/conversor.py
+                    find artefato -maxdepth 3 -type f -print
+                '''
+
+                stash name: 'artefato-build', includes: 'artefato/**'
+            }
+        }
+
+        stage('Testes em outro container') {
+            agent {
+                docker {
+                    image 'python:3.11-slim'
+                }
+            }
+            steps {
+                unstash 'fontes'
+                unstash 'artefato-build'
+
+                sh '''
+                    set -eu
+                    echo "Container exclusivo dos TESTES: $(hostname)"
+                    python --version
+
+                    python -m venv .venv-testes
+                    .venv-testes/bin/python -m pip install -r requirements-dev.txt
+                    mkdir -p relatorios
+
+                    cd artefato
+                    ../.venv-testes/bin/python -m pytest ../tests \
+                        -v --rootdir=. --import-mode=importlib \
+                        --junitxml=../relatorios/testes.xml
+                '''
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'relatorios/testes.xml'
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Build e testes executados com sucesso em containers separados.'
+        }
+        failure {
+            echo 'O pipeline falhou. Verifique o estagio destacado em vermelho.'
+        }
+    }
+}
